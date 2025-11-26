@@ -1,0 +1,89 @@
+`---
+- name: Manage Tomcat Installation and Upgrade
+  hosts: canary
+  become: yes
+  vars:
+    keystore_pass: ${JSON.stringify($keystorePass)}
+    keystore: ${JSON.stringify($keystorePath)}
+  tasks:
+
+    - name: Get certificate info for all certs from keystore
+      ansible.builtin.shell: |
+        keytool -list -v -keystore "{{ keystore }}" -storepass "{{ keystore_pass }}"
+      register: keystore_cert_details
+      ignore_errors: true
+
+    - name: Exit play if keystore password is incorrect
+      ansible.builtin.meta: end_play
+      when: >
+        'keystore password was incorrect' in keystore_cert_details.stdout | lower or
+        'unrecoverablekeyexception' in keystore_cert_details.stdout | lower or
+        'badpaddingexception' in keystore_cert_details.stdout | lower or
+        keystore_cert_details.rc != 0
+
+    - name: Parse certificate details into clean JSON
+      set_fact:
+        certificates_json: >-
+          {% set certs = [] %}
+          {% set keystore_path_local = keystore %}
+          {% set current_cert = {} %}
+          {% for line in keystore_cert_details.stdout_lines %}
+            {% if "Alias name:" in line %}
+              {% if current_cert %}{% set _ = certs.append(current_cert.copy()) %}{% endif %}
+              {% set _ = current_cert.update({
+                "alias": line.split(":", 1)[1]|trim,
+                "subject": "",
+                "issuer": "",
+                "validFrom": "",
+                "validTo": "",
+                "sha1Thumbprint": "",
+                "sha256Thumbprint": "",
+                "serialNumber": "",
+                "dnsNames": [],
+                "additional_data": {
+                    "keystore_path": keystore_path_local
+                  }
+              }) %}
+            {% elif "Owner:" in line %}
+              {% set _ = current_cert.update({"subject": line.split(":", 1)[1]|trim}) %}
+            {% elif "Issuer:" in line %}
+              {% set _ = current_cert.update({"issuer": line.split(":", 1)[1]|trim}) %}
+            {% elif "Serial number:" in line %}
+              {% set _ = current_cert.update({"serialNumber": line.split(":", 1)[1]|trim}) %}
+            {% elif "Valid from:" in line %}
+              {% set parts = line.split("until:") %}
+              {% set _ = current_cert.update({
+                "validFrom": parts[0].split(":", 1)[1]|trim,
+                "validTo": parts[1]|trim if parts|length > 1 else ""
+              }) %}
+            {% elif "SHA1:" in line %}
+              {% set _ = current_cert.update({"sha1Thumbprint": line.split("SHA1:", 1)[1]|trim}) %}
+            {% elif "SHA256:" in line %}
+              {% set _ = current_cert.update({"sha256Thumbprint": line.split("SHA256:", 1)[1]|trim}) %}
+            {% elif "*******************************************" in line and current_cert %}
+              {% set _ = certs.append(current_cert.copy()) %}
+              {% set _ = current_cert.clear() %}
+            {% endif %}
+          {% endfor %}
+          {% if current_cert %}{% set _ = certs.append(current_cert.copy()) %}{% endif %}
+          {{ certs | to_json }}
+
+    - name: Print parsed certificate JSON
+      debug:
+        var: certificates_json
+        verbosity: 0
+
+    - name: Save clean JSON to variable
+      set_fact:
+        clean_json: "{{ certificates_json | from_json | to_nice_json }}"
+
+    - name: Display properly formatted JSON
+      debug:
+        msg: "{{ clean_json }}"
+      when: clean_json is defined
+
+    - name: Print the OS type
+      debug:
+        msg: "This host is running {{ ansible_os_family }}"
+
+`
